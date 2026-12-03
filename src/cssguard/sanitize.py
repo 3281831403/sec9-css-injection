@@ -16,7 +16,7 @@ _COMMENT = re.compile(r"/\*.*?\*/", re.S)
 _ESCAPE_HEX = re.compile(r"\\([0-9a-fA-F]{1,6})[ \t\r\n]?")
 _ESCAPE_CHAR = re.compile(r"\\([^0-9a-fA-F])")
 _SPACE = re.compile(r"[ \t\r\n\f]+")
-_URL = re.compile(r"url\(\s*([^)]*)\)")
+_URL = re.compile(r"url\(\s*([^)]*?)\s*\)", re.IGNORECASE)
 _DEFAULT_PROPERTIES = (
     "background",
     "background-color",
@@ -31,8 +31,18 @@ _DEFAULT_PROPERTIES = (
     "text-align",
     "text-decoration",
 )
-_KEYWORDS = ("expression", "javascript:", "vbscript:", "@import", "-moz-binding")
+# Five forbidden classes: expressions, script protocols, imports, bindings
+# and CSS behaviours.
+_KEYWORDS = (
+    "expression",
+    "javascript:",
+    "vbscript:",
+    "@import",
+    "-moz-binding",
+    "behavior",
+)
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+_MAX_CODEPOINT = 0x10FFFF
 
 
 def create_policy(properties=None, max_length=512):
@@ -56,11 +66,20 @@ def create_policy(properties=None, max_length=512):
 
 def _strip_comments(text):
     """Remove CSS comments before any keyword matching happens."""
-    return text
+    return _COMMENT.sub("", text)
 
 
 def _decode_escapes(text):
     """Resolve hexadecimal and character escapes into plain characters."""
+
+    def hex_repl(match):
+        codepoint = int(match.group(1), 16)
+        if codepoint > _MAX_CODEPOINT or 0xD800 <= codepoint <= 0xDFFF:
+            raise ValueError("invalid declaration")
+        return chr(codepoint)
+
+    text = _ESCAPE_HEX.sub(hex_repl, text)
+    text = _ESCAPE_CHAR.sub(lambda match: match.group(1), text)
     return text
 
 
@@ -68,8 +87,28 @@ def normalize_value(value):
     """Strip comments, decode escapes and collapse whitespace in a value."""
     value = _strip_comments(value)
     value = _decode_escapes(value)
-    value = value
+    value = _SPACE.sub(" ", value)
     return value.strip()
+
+
+def _is_balanced(value):
+    """Check quote pairing and parenthesis depth outside of quoted strings."""
+    quote = None
+    depth = 0
+    for char in value:
+        if quote is not None:
+            if char == quote:
+                quote = None
+            continue
+        if char in ("'", '"'):
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+    return quote is None and depth == 0
 
 
 def tokenize_declarations(text):
@@ -100,7 +139,7 @@ def tokenize_declarations(text):
                 raise ValueError("invalid sheet")
             current.append(char)
             continue
-        if char == ";" and quote is None:
+        if char == ";" and depth == 0 and quote is None:
             parts.append("".join(current))
             current = []
             continue
@@ -117,20 +156,26 @@ def sanitize_declaration(policy, text):
         raise ValueError("invalid policy")
     if not isinstance(text, str):
         raise ValueError("invalid declaration")
-    if not (1 <= len(text) <= 1024):
+    if not (1 <= len(text) <= policy["max_length"]):
         raise ValueError("invalid declaration")
     name, separator, raw_value = text.partition(":")
     if not separator:
         raise ValueError("invalid declaration")
-    name = name.strip()
-    if _NAME.match(name) is None:
+    name = name.strip().lower()
+    if _NAME.match(name) is None or name not in policy["properties"]:
         raise ValueError("property not allowed")
     value = normalize_value(raw_value)
     if not value or len(value) > policy["max_length"]:
         raise ValueError("invalid declaration")
+    # Canonical values never carry comment markers or backslashes, which keeps
+    # repeated sanitisation idempotent and blocks escape re-introduction.
+    if "/*" in value or "*/" in value or "\\" in value:
+        raise ValueError("invalid declaration")
     if _CONTROL.search(value):
         raise ValueError("invalid declaration")
     if "{" in value or "}" in value:
+        raise ValueError("invalid declaration")
+    if not _is_balanced(value):
         raise ValueError("invalid declaration")
     lowered = value.lower()
     for keyword in _KEYWORDS:
@@ -140,12 +185,8 @@ def sanitize_declaration(policy, text):
         target = match.group(1).strip()
         if len(target) >= 2 and target[0] == target[-1] and target[0] in ("'", '"'):
             target = target[1:-1].strip()
-        if not target.lower().startswith(("https://", "http://")):
+        if not target.lower().startswith("https://"):
             raise ValueError("forbidden url")
-    if value.count("(") != value.count(")"):
-        raise ValueError("invalid declaration")
-    if value.count("'") % 2 or value.count('"') % 2:
-        raise ValueError("invalid declaration")
     return "%s: %s" % (name, value)
 
 
@@ -183,5 +224,5 @@ def render_sheet(state):
         raise ValueError("bad phase")
     rendered = dict(state)
     rendered["phase"] = "rendered"
-    rendered["text"] = ";".join(state["rules"])
+    rendered["text"] = "; ".join(state["rules"])
     return rendered
